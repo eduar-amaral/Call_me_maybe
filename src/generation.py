@@ -305,6 +305,10 @@ class ConstrainedGenerator(BaseModel):
             "Generate a function call using the selected function.\n"
             "Interpret the complete user request and generate the intended "
             "value for every parameter.\n"
+            "When extracting literal text from the user request, preserve "
+            "all characters that are part of the intended value, including "
+            "quotation marks, apostrophes, punctuation, braces, and special "
+            "characters. Do not remove or normalize these characters.\n"
             "When a parameter represents a regular expression:\n"
             "- Generate a pattern that matches the complete intended target.\n"
             "- Distinguish literal text from character classes and broader "
@@ -510,13 +514,19 @@ class ConstrainedGenerator(BaseModel):
 
         validator = SchemaPrefixValidator([selected_function])
 
+        json_prefix = (
+            '{"name":'
+            + json.dumps(selected_function.name, ensure_ascii=False)
+            + ',"parameters":{'
+        )
+
         prompt = self._build_prompt(
             user_prompt,
             selected_function,
-        )
+        ) + "\n" + json_prefix
 
         input_ids = self.model.encode(prompt)
-        generated_text = ""
+        generated_text = json_prefix
 
         for _ in range(1, self.max_new_tokens + 1):
             next_token_id, next_text, token_text = self._get_next_token(

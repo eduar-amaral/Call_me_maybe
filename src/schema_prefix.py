@@ -347,11 +347,14 @@ class SchemaPrefixValidator(BaseModel):
 
         parser = JSONPrefixParser(text=text)
 
+        if not text:
+            return True
+
         try:
             parser._skip_whitespace()
 
             if parser._peek() is None:
-                return True
+                return False
 
             if parser._peek() != "{":
                 raise InvalidJSONPrefix()

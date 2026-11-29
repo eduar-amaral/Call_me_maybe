@@ -1,3 +1,4 @@
+
 import json
 import sys
 from pathlib import Path
@@ -28,6 +29,7 @@ def main() -> None:
         )
 
         results: list[dict[str, object]] = []
+        total_start_time = perf_counter()
 
         for index, prompt in enumerate(prompts, start=1):
             print(f"\n[{index}/{len(prompts)}] Generating...")
@@ -59,7 +61,18 @@ def main() -> None:
             json.dump(results, output_file, ensure_ascii=False, indent=2)
             output_file.write("\n")
 
+        total_elapsed_time = perf_counter() - total_start_time
+        average_time = total_elapsed_time / len(results) if results else 0
+
+        total_minutes, total_seconds = divmod(int(total_elapsed_time), 60)
+
+        print()
         print(f"Generated {len(results)} function calls")
+        print(
+            f"Total execution time: "
+            f"{total_minutes}m {total_seconds:02d}s"
+        )
+        print(f"Average time per call: {average_time:.2f}s")
         print(f"Saved results to {output_path}")
 
     except KeyboardInterrupt:

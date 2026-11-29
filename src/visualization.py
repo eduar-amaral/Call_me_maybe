@@ -17,4 +17,4 @@ def visualize_generation_result(
     print(f"Function:   {result['name']}")
     print(f"Parameters: {parameters}")
     print(f"Time:       {elapsed_time:.2f}s")
-    print("Status:     SUCCESS")
+    print("Status:     JSON Generated")
