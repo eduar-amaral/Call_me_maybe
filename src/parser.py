@@ -1,3 +1,4 @@
+"""Safe loading and Pydantic validation of project input JSON files."""
 
 import json
 from pathlib import Path

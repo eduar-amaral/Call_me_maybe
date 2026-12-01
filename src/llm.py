@@ -1,3 +1,4 @@
+"""Public wrapper around the provided local language-model SDK."""
 
 import importlib
 from typing import Any, cast
@@ -60,47 +61,3 @@ class LanguageModel(BaseModel):
             list[float],
             self._model.get_logits_from_input_ids(input_ids),
         )
-
-    def get_vocab_path(self) -> str:
-        """Get path to the model vocabulary file.
-
-        Returns:
-            Filesystem path to the tokenizer vocabulary file.
-        """
-        return cast(str, self._model.get_path_to_vocab_file())
-
-    def generate(
-        self,
-        prompt: str,
-        max_new_tokens: int = 32,
-    ) -> str:
-        """Generate text with greedy decoding.
-
-        Args:
-            prompt: Prompt text used as generation context.
-            max_new_tokens: Maximum number of output tokens.
-
-        Returns:
-            Decoded generated text.
-
-        Raises:
-            ValueError: If ``max_new_tokens`` is lower than 1.
-        """
-        if max_new_tokens < 1:
-            raise ValueError("max_new_tokens must be positive")
-
-        input_ids = self.encode(prompt)
-        generated_ids: list[int] = []
-
-        for _ in range(max_new_tokens):
-            logits = self.get_logits(input_ids)
-
-            next_token_id = max(
-                range(len(logits)),
-                key=logits.__getitem__,
-            )
-
-            generated_ids.append(next_token_id)
-            input_ids.append(next_token_id)
-
-        return self.decode(generated_ids)

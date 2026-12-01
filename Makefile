@@ -1,64 +1,74 @@
 SHELL := /bin/bash
 
 UV := uv
-SGOINFRE := $(shell if [ -d /sgoinfre/$(USER) ]; then echo /sgoinfre/$(USER); else echo $(HOME); fi)
 
-UV_ENV := UV_CACHE_DIR=$(SGOINFRE)/.cache/uv \
-          UV_PROJECT_ENVIRONMENT=$(SGOINFRE)/.venv_cmm \
-          HF_HOME=$(SGOINFRE)/.cache/huggingface
+PROJECT_DIR := $(CURDIR)
+UV_CACHE := $(PROJECT_DIR)/.cache/uv
+HF_CACHE := $(PROJECT_DIR)/.cache/huggingface
+VENV := $(PROJECT_DIR)/.venv
+
+UV_ENV := UV_CACHE_DIR=$(UV_CACHE) \
+          UV_PROJECT_ENVIRONMENT=$(VENV) \
+          HF_HOME=$(HF_CACHE)
 
 prepare-cache:
-	mkdir -p "$(SGOINFRE)/.cache/uv"
-	mkdir -p "$(SGOINFRE)/.cache/huggingface"
+	@mkdir -p "$(UV_CACHE)" "$(HF_CACHE)"
 
 check-install:
-	@if [ ! -x "$(SGOINFRE)/.venv_cmm/bin/python" ]; then \
-		echo "Dependencies are not installed. Run 'make install' first."; \
-		exit 1; \
-	fi
+	@test -x "$(VENV)/bin/python" || \
+		(echo "Dependencies not installed. Run 'make install'."; exit 1)
 
 install: prepare-cache
+	@echo "Installing dependencies..."
 	$(UV_ENV) $(UV) sync
+	@echo "Installation complete."
 
-run: prepare-cache check-install
-	$(UV_ENV) $(UV) run python -m src
+run: check-install
+	@echo "Starting Call_me_maybe..."
+	@$(UV_ENV) $(UV) run --quiet python -m src
 
-debug: prepare-cache check-install
-	$(UV_ENV) $(UV) run python -m pdb -m src
+debug: check-install
+	@echo "Starting debugger..."
+	@$(UV_ENV) $(UV) run --quiet python -m pdb -m src
 
-lint: prepare-cache check-install
-	$(UV_ENV) $(UV) run flake8 .
-	$(UV_ENV) $(UV) run mypy . \
+lint: check-install
+	@echo "Running Flake8..."
+	@$(UV_ENV) $(UV) run --quiet flake8 .
+	@echo "Running MyPy..."
+	@$(UV_ENV) $(UV) run --quiet mypy . \
 		--warn-return-any \
 		--warn-unused-ignores \
 		--ignore-missing-imports \
 		--disallow-untyped-defs \
 		--check-untyped-defs
+	@echo "Lint complete."
 
-lint-strict: prepare-cache check-install
-	$(UV_ENV) $(UV) run flake8 .
-	$(UV_ENV) $(UV) run mypy . --strict
+lint-strict: check-install
+	@echo "Running strict lint..."
+	@$(UV_ENV) $(UV) run --quiet flake8 .
+	@$(UV_ENV) $(UV) run --quiet mypy . --strict
+	@echo "Strict lint complete."
 
 clean:
-	find . -type d \( \
+	@echo "Cleaning temporary files..."
+	@find . -type d \( \
 		-name "__pycache__" -o \
 		-name ".mypy_cache" -o \
 		-name ".pytest_cache" -o \
 		-name ".ruff_cache" -o \
 		-name ".tox" \
 	\) -prune -exec rm -rf {} +
-	find . -type f \( \
-		-name "*.pyc" -o \
-		-name "*.pyo" \
-	\) -delete
-	rm -rf .coverage coverage.xml htmlcov
+	@find . -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete
+	@rm -rf .coverage coverage.xml htmlcov
+	@echo "Cleanup complete."
 
 fclean: clean
-	rm -rf .venv
-	rm -rf "$(SGOINFRE)/.venv_cmm"
+	@echo "Removing virtual environment, caches and generated output..."
+	@rm -rf "$(VENV)" "$(UV_CACHE)" "$(HF_CACHE)" data/output
+	@echo "Full cleanup complete."
 
 re:
-	$(MAKE) fclean
-	$(MAKE) install
+	@$(MAKE) fclean
+	@$(MAKE) install
 
-.PHONY: install run debug lint lint-strict clean fclean re prepare-cache check-install
+.PHONY: prepare-cache check-install install run debug lint lint-strict clean fclean re

@@ -1,3 +1,4 @@
+"""Command-line argument parsing for the function-calling application."""
 
 import argparse
 
@@ -8,7 +9,6 @@ def build_parser() -> argparse.ArgumentParser:
     Returns:
         Configured ``ArgumentParser`` for CLI options.
     """
-
     parser = argparse.ArgumentParser(
         description="LLM-based function calling with constrained decoding."
     )
@@ -40,6 +40,5 @@ def parse_args() -> argparse.Namespace:
     Returns:
         Parsed command-line namespace.
     """
-
     parser = build_parser()
     return parser.parse_args()

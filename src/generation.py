@@ -1,572 +1,579 @@
+"""Constrained function selection and typed parameter generation."""
 
-import json
-from typing import Any, cast
+from __future__ import annotations
+
+import math
+import re
+from typing import Any, ClassVar
 
 import numpy as np
+
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
+from src.llm import LanguageModel
 from src.models import FunctionDefinition
-from src.schema_prefix import SchemaPrefixValidator
 
 
 class TrieNode(BaseModel):
-    """Node containing valid function-name continuations."""
+    """Node of a token trie.
+
+    Each path from the root spells the token ids of one allowed text.
+
+    Attributes:
+        children: Mapping from token id to the next node. Its keys are
+            the only tokens allowed at this point.
+        value: Text that ends at this node, or ``None`` if no allowed
+            text ends here.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    children: dict[int, "TrieNode"] = Field(default_factory=dict)
-    function_name: str | None = None
-
-
-class FunctionTrie(BaseModel):
-    """Token trie for constrained function selection."""
-
-    model_config = ConfigDict(
-        arbitrary_types_allowed=True,
-        extra="forbid",
-    )
-
-    model: Any
-    prompt: str
-    function_names: list[str] = Field(min_length=1)
-    root: TrieNode = Field(default_factory=TrieNode)
-    base_ids: list[int] = Field(default_factory=list)
-
-    def __init__(
-        self,
-        model: Any,
-        prompt: str,
-        function_names: list[str],
-    ) -> None:
-        """Build a Trie from function names tokenized in their prompt context.
-
-        Args:
-            model: Model adapter exposing tokenization and logits APIs.
-            prompt: Selection prompt preceding the function name.
-            function_names: Available function names.
-
-        Raises:
-            ValueError: If tokenization changes the prompt prefix or
-                function-name token sequences are ambiguous.
-        """
-        super().__init__(
-            model=model,
-            prompt=prompt,
-            function_names=function_names,
-        )
-
-    def model_post_init(self, context: Any) -> None:
-        """Build token sequences for all available function names.
-
-        Args:
-            context: Pydantic initialization context.
-
-        Raises:
-            ValueError: If tokenization changes the prompt prefix or
-                function-name token sequences are ambiguous.
-        """
-        self.base_ids = self.model.encode(self.prompt)
-
-        for name in self.function_names:
-            candidate_ids = self.model.encode(f"{self.prompt}{name}\n")
-
-            if candidate_ids[:len(self.base_ids)] != self.base_ids:
-                raise ValueError(
-                    "Function name tokenization changed the prompt prefix."
-                )
-
-            continuation = candidate_ids[len(self.base_ids):]
-
-            if not continuation:
-                raise ValueError(
-                    f"Empty token sequence for function: {name}"
-                )
-
-            self._insert(continuation, name)
-
-    def _insert(
-        self,
-        token_ids: list[int],
-        function_name: str,
-    ) -> None:
-        """Insert a function-name token sequence into the Trie.
-
-        Args:
-            token_ids: Token sequence representing the function name.
-            function_name: Function name associated with the sequence.
-
-        Raises:
-            ValueError: If the token sequence is ambiguous or duplicated.
-        """
-        node = self.root
-
-        for token_id in token_ids:
-            if node.function_name is not None:
-                raise ValueError(
-                    "Ambiguous function-name token sequences."
-                )
-
-            node = node.children.setdefault(token_id, TrieNode())
-
-        if node.function_name is not None or node.children:
-            raise ValueError(
-                f"Ambiguous function-name token sequence: {function_name}"
-            )
-
-        node.function_name = function_name
-
-    def select_function(
-        self,
-        model: Any,
-        input_ids: list[int],
-    ) -> str:
-        """Select a function using constrained greedy decoding.
-
-        Args:
-            model: Model adapter exposing next-token logits.
-            input_ids: Tokenized selection prompt.
-
-        Returns:
-            Name of the selected function.
-
-        Raises:
-            RuntimeError: If the model returns insufficient logits or
-                selection does not reach a valid function.
-            ValueError: If input ids do not match the Trie prompt.
-        """
-        if input_ids != self.base_ids:
-            raise ValueError("Input ids do not match the Trie prompt.")
-
-        node = self.root
-
-        while node.function_name is None:
-            if not node.children:
-                raise RuntimeError(
-                    "Function selection ended without a valid function."
-                )
-
-            logits = model.get_logits(input_ids)
-            valid_tokens = list(node.children)
-
-            if max(valid_tokens) >= len(logits):
-                raise RuntimeError(
-                    "Model returned insufficient logits for Trie tokens."
-                )
-
-            next_token_id = max(
-                valid_tokens,
-                key=lambda token_id: logits[token_id],
-            )
-
-            input_ids.append(next_token_id)
-            node = node.children[next_token_id]
-
-        return node.function_name
+    children: dict[int, TrieNode] = Field(default_factory=dict)
+    value: str | None = None
 
 
 class ConstrainedGenerator(BaseModel):
-    """Generate schema-compliant function calls token by token."""
+    """Generate schema-compliant function calls token by token.
 
+    The model produces a single line of the form
+    ``function_name,key: value,key: value``. At every step the logits are
+    masked so that only tokens keeping the line valid can be chosen.
+    Finite sets of texts (function names, booleans) are enforced with token
+    tries. Open sets (numbers, strings) are enforced with pattern rules.
+
+    Attributes:
+        model: Language model wrapper used to obtain logits.
+        functions: Available function definitions.
+        max_new_tokens: Maximum number of tokens generated per string.
+    """
     model_config = ConfigDict(
         arbitrary_types_allowed=True,
         extra="forbid",
     )
 
-    model: Any
+    NUM_CHARS: ClassVar[frozenset[str]] = frozenset("0123456789.-+eE")
+    SUPPORTED_TYPES: ClassVar[tuple[str, ...]] = (
+        "number", "integer", "string", "boolean",
+    )
+    MAX_NUM_TOKENS: ClassVar[int] = 20
+
+    model: LanguageModel
     functions: list[FunctionDefinition] = Field(min_length=1)
     max_new_tokens: int = Field(default=128, gt=0)
 
-    _validator: SchemaPrefixValidator = PrivateAttr()
-    _token_text_cache: dict[int, str | None] = PrivateAttr(
-        default_factory=dict
-    )
-    _prefix_validity_cache: dict[str, bool] = PrivateAttr(
-        default_factory=dict
-    )
-    _prompt_prefix: str = PrivateAttr(default="")
-
-    def __init__(
-        self,
-        model: Any,
-        functions: list[FunctionDefinition],
-        max_new_tokens: int = 128,
-    ) -> None:
-        """Initialize constrained generation state.
-
-        Args:
-            model: Model adapter exposing encode/decode/logits APIs.
-            functions: Available function definitions for schema enforcement.
-            max_new_tokens: Maximum number of generated tokens per prompt.
-
-        Raises:
-            ValueError: If max_new_tokens is lower than 1 or no functions
-                are provided.
-        """
-        super().__init__(
-            model=model,
-            functions=functions,
-            max_new_tokens=max_new_tokens,
-        )
+    _functions: dict[str, FunctionDefinition] = PrivateAttr()
+    _tokens: list[str] = PrivateAttr(default_factory=list)
+    _stop_id: int = PrivateAttr(default=0)
+    _comma_id: int = PrivateAttr(default=0)
+    _quote_id: int = PrivateAttr(default=0)
+    _name_trie: TrieNode = PrivateAttr(default_factory=TrieNode)
+    _bool_trie: TrieNode = PrivateAttr(default_factory=TrieNode)
+    _num_ids: list[int] = PrivateAttr(default_factory=list)
+    _str_ids: Any = PrivateAttr(default=None)
+    _system_prompt: str = PrivateAttr(default="")
 
     def model_post_init(self, context: Any) -> None:
-        """Initialize private generation state.
+        """Validate functions and build token lookup tables.
 
         Args:
             context: Pydantic initialization context.
-        """
-        self._validator = SchemaPrefixValidator(self.functions)
-        self._prompt_prefix = self._build_prompt_prefix()
 
-    def _build_prompt_prefix(self) -> str:
-        """Build the context containing all available function definitions.
-
-        Returns:
-            Text describing the available functions and their parameters.
+        Raises:
+            ValueError: If function names are duplicated or a parameter
+                type is not supported.
         """
-        definitions = []
+        self._functions = {
+            function.name: function
+            for function in self.functions
+        }
+
+        if len(self._functions) != len(self.functions):
+            raise ValueError("Duplicate function names are not allowed.")
 
         for function in self.functions:
-            parameters = []
+            for key, definition in function.parameters.items():
+                if definition.type not in self.SUPPORTED_TYPES:
+                    raise ValueError(
+                        f"Unsupported parameter type "
+                        f"'{definition.type}' in {function.name}.{key}"
+                    )
 
-            for name, parameter in function.parameters.items():
-                parameter_info = f"{name}: {parameter.type}"
+        size = len(self.model.get_logits([42]))
+        self._tokens = [self.model.decode([i]) for i in range(size)]
 
-                if parameter.description:
-                    parameter_info += f" ({parameter.description})"
+        self._stop_id = self.model.encode("<|im_end|>")[0]
+        self._comma_id = self.model.encode(",")[0]
+        self._quote_id = self.model.encode('"')[0]
 
-                parameters.append(parameter_info)
+        self._name_trie = self.build_trie(list(self._functions))
+        self._bool_trie = self.build_trie(["true", "false"])
+        self._num_ids = [
+            i for i, text in enumerate(self._tokens)
+            if text and set(text) <= self.NUM_CHARS
+        ]
+        self._str_ids = np.array(
+            [
+                i for i, text in enumerate(self._tokens)
+                if text and not (
+                    text.startswith("<|") and text.endswith("|>")
+                )
+            ],
+            dtype=np.int64,
+        )
+        self._system_prompt = self.build_system_prompt()
 
-            parameter_text = ", ".join(parameters)
+    def build_trie(self, texts: list[str]) -> TrieNode:
+        """Build a token trie for a finite set of allowed texts.
 
-            definitions.append(
-                f"{function.name}({parameter_text}): "
-                f"{function.description}"
+        Args:
+            texts: Strings the model is allowed to write.
+
+        Returns:
+            The root node of the trie.
+
+        Raises:
+            RuntimeError: If a text has no tokens or two texts produce the
+                same token path.
+        """
+        root = TrieNode()
+
+        for text in texts:
+            token_ids = self.model.encode(text)
+
+            if not token_ids:
+                raise RuntimeError(f"Empty token sequence: {text!r}")
+
+            node = root
+
+            for token_id in token_ids:
+                node = node.children.setdefault(token_id, TrieNode())
+
+            if node.value is not None:
+                raise RuntimeError(f"Ambiguous options: {text!r}")
+
+            node.value = text
+
+        return root
+
+    def describe_functions(self) -> str:
+        """Describe every function on one line.
+
+        Returns:
+            Text listing name, description and parameters per function.
+        """
+        lines = []
+
+        for function in self.functions:
+            params = ", ".join(
+                f"{key} ({definition.type})"
+                for key, definition in function.parameters.items()
+            )
+            lines.append(
+                f"- {function.name}: {function.description} "
+                f"Parameters: {params or 'none'}"
             )
 
-        return (
-            "Choose the function that best matches the user request. "
-            "Interpret the complete request and identify the intended "
-            "values for its parameters.\n"
-            "When a parameter represents a regular expression:\n"
-            "- Generate a pattern that matches the complete intended target.\n"
-            "- Distinguish literal text from character classes and broader "
-            "character categories.\n"
-            "- Pay attention to quantifiers such as 'all' and 'any'.\n"
-            "- Consider uppercase and lowercase characters when relevant.\n"
-            "Do not simply copy a word or number from the request when a "
-            "regular expression is needed.\n"
-            "Available functions:\n"
-            + "\n".join(definitions)
-            + "\n"
-        )
+        return "\n".join(lines)
 
-    def _build_selection_prompt(self, user_prompt: str) -> str:
-        """Build the prompt used for constrained function selection.
-
-        Args:
-            user_prompt: Natural-language request from input data.
+    def build_system_prompt(self) -> str:
+        """Build the system prompt with rules, examples and functions.
 
         Returns:
-            Prompt containing function definitions and the user request.
+            The system prompt text.
         """
         return (
-            self._prompt_prefix
-            + f"User request: {user_prompt}\n"
-            + "Selected function:\n"
+            "You are a function-calling assistant.\n"
+            "Choose the one function that fits the user's request, then "
+            "extract its arguments from the request.\n"
+            "Reply with a single line: the function name, then each "
+            "argument as ,key: value\n"
+            "Rules:\n"
+            "- Copy values from the request. Never calculate or solve "
+            "anything.\n"
+            "- Strings go in double quotes. Numbers have no quotes.\n"
+            "- Booleans are true or false, with no quotes.\n"
+            "- Write a string exactly as it appears in the request, "
+            "without changes.\n"
+            "- Regex patterns must be short and simple, with a single "
+            "backslash (like \\d).\n"
+            "- Nothing else: no explanations.\n"
+            "Example (a different function list):\n"
+            "Request: Remove the digits from \"a1b2\"\n"
+            "Answer: fn_strip,text: \"a1b2\",pattern: \"\\d\"\n"
+            "Request: Add 7 and 1.5\n"
+            "Answer: fn_sum,x: 7,y: 1.5\n"
+            "Functions:\n"
+            f"{self.describe_functions()}"
         )
-
-    def _build_prompt(
-        self,
-        user_prompt: str,
-        function: FunctionDefinition,
-    ) -> str:
-        """Build the JSON generation prompt for the selected function.
-
-        Args:
-            user_prompt: Natural-language request from input data.
-            function: Function selected by the Trie.
-
-        Returns:
-            Prompt containing the selected function and original request.
-        """
-        parameters = []
-
-        for name, parameter in function.parameters.items():
-            parameter_info = f"{name}: {parameter.type}"
-
-            if parameter.description:
-                parameter_info += f" ({parameter.description})"
-
-            parameters.append(parameter_info)
-
-        parameter_text = ", ".join(parameters)
-
-        return (
-            "Generate a function call using the selected function.\n"
-            "Interpret the complete user request and generate the intended "
-            "value for every parameter.\n"
-            "When extracting literal text from the user request, preserve "
-            "all characters that are part of the intended value, including "
-            "quotation marks, apostrophes, punctuation, braces, and special "
-            "characters. Do not remove or normalize these characters.\n"
-            "When a parameter represents a regular expression:\n"
-            "- Generate a pattern that matches the complete intended target.\n"
-            "- Distinguish literal text from character classes and broader "
-            "character categories.\n"
-            "- Pay attention to quantifiers such as 'all' and 'any'.\n"
-            "- Consider uppercase and lowercase characters when relevant.\n"
-            "Do not simply copy a word or number from the request when a "
-            "regular expression is needed.\n"
-            'Return only a JSON object with keys "name" and "parameters".\n'
-            f"Function: {function.name}\n"
-            f"Description: {function.description}\n"
-            f"Parameters: {parameter_text}\n"
-            f"User request: {user_prompt}\n"
-            "JSON:"
-        )
-
-    def _is_valid_prefix(
-        self,
-        text: str,
-        validator: SchemaPrefixValidator,
-    ) -> bool:
-        """Validate and cache JSON prefixes.
-
-        Args:
-            text: Candidate partial JSON text.
-            validator: Schema validator for the selected function.
-
-        Returns:
-            True when the prefix can still become a valid function call.
-        """
-        cached = self._prefix_validity_cache.get(text)
-
-        if cached is not None:
-            return cached
-
-        is_valid = validator.is_valid_call_prefix(text)
-
-        if len(self._prefix_validity_cache) > 100_000:
-            self._prefix_validity_cache.clear()
-
-        self._prefix_validity_cache[text] = is_valid
-
-        return is_valid
-
-    def _get_token_text(self, token_id: int) -> str | None:
-        """Decode and cache a token string.
-
-        Args:
-            token_id: Token id to decode.
-
-        Returns:
-            Decoded token text, or None when decoding fails.
-        """
-        if token_id not in self._token_text_cache:
-            try:
-                self._token_text_cache[token_id] = self.model.decode(
-                    [token_id]
-                )
-            except (IndexError, KeyError, ValueError):
-                self._token_text_cache[token_id] = None
-
-        return self._token_text_cache[token_id]
-
-    def _get_next_token(
-        self,
-        input_ids: list[int],
-        current_text: str,
-        validator: SchemaPrefixValidator,
-    ) -> tuple[int, str, str]:
-        """Select the best valid next token.
-
-        Args:
-            input_ids: Current input token ids passed to the model.
-            current_text: Generated JSON text so far.
-            validator: Schema validator for the selected function.
-
-        Returns:
-            A tuple containing the accepted token id, updated text,
-            and decoded token text.
-
-        Raises:
-            RuntimeError: If no candidate token keeps a valid prefix.
-        """
-        logits = np.asarray(
-            self.model.get_logits(input_ids),
-            dtype=np.float64,
-        )
-
-        vocab_size = int(logits.shape[0])
-
-        if vocab_size == 0:
-            raise RuntimeError("Model returned empty logits.")
-
-        seen: set[int] = set()
-        current_k = min(128, vocab_size)
-
-        while current_k <= vocab_size:
-            top_candidates = np.argpartition(
-                logits,
-                -current_k,
-            )[-current_k:]
-
-            top_candidates = top_candidates[
-                np.argsort(logits[top_candidates])[::-1]
-            ]
-
-            for candidate in top_candidates:
-                token_id = int(candidate)
-
-                if token_id in seen:
-                    continue
-
-                seen.add(token_id)
-
-                token_text = self._get_token_text(token_id)
-
-                if not token_text:
-                    continue
-
-                candidate_text = current_text + token_text
-
-                if not self._is_valid_prefix(candidate_text, validator):
-                    continue
-
-                return token_id, candidate_text, token_text
-
-            if current_k == vocab_size:
-                break
-
-            current_k = min(current_k * 2, vocab_size)
-
-        raise RuntimeError(
-            "No valid next token found for the current JSON prefix."
-        )
-
-    @staticmethod
-    def _normalize_parameters(
-        parameters: dict[str, object],
-        function: FunctionDefinition,
-    ) -> dict[str, object]:
-        """Normalize number parameters to float values.
-
-        Args:
-            parameters: Generated function parameters.
-            function: Function definition containing parameter types.
-
-        Returns:
-            Parameters with number values normalized to floats.
-        """
-        normalized: dict[str, object] = {}
-
-        for name, value in parameters.items():
-            parameter = function.parameters[name]
-
-            if (
-                parameter.type == "number"
-                and isinstance(value, (int, float))
-                and not isinstance(value, bool)
-            ):
-                normalized[name] = float(value)
-            else:
-                normalized[name] = value
-
-        return normalized
 
     def generate(self, user_prompt: str) -> dict[str, object]:
-        """Generate a single schema-valid function call.
+        """Generate a complete function call.
+
+        Flow: build the prompt, choose the function name, generate each
+        parameter in order, then validate the final result.
 
         Args:
-            user_prompt: Natural-language request to transform into a call.
+            user_prompt: Natural-language request.
 
         Returns:
-            A dictionary containing the selected function name and parameters.
+            Dictionary with the function ``name`` and its ``parameters``.
 
         Raises:
-            ValueError: If the input prompt is empty.
-            RuntimeError: If function selection or generation fails, or
-                if the generated call violates schema constraints.
+            ValueError: If the prompt is empty.
+            RuntimeError: If generation fails or the result violates the
+                function schema.
         """
         if not user_prompt.strip():
             raise ValueError("User prompt cannot be empty.")
 
-        self._prefix_validity_cache.clear()
+        ids = self.model.encode(self.build_prompt(user_prompt))
 
-        selection_prompt = self._build_selection_prompt(user_prompt)
+        name = self.walk_trie(ids, self._name_trie)
+        function = self._functions[name]
 
-        function_trie = FunctionTrie(
-            self.model,
-            selection_prompt,
-            [function.name for function in self.functions],
-        )
+        parameters: dict[str, object] = {}
 
-        selected_name = function_trie.select_function(
-            self.model,
-            function_trie.base_ids.copy(),
-        )
+        for key, definition in function.parameters.items():
+            ids.extend(self.model.encode(f",{key}: "))
+            parameters[key] = self.generate_value(ids, definition.type)
 
-        selected_function = next(
-            function
-            for function in self.functions
-            if function.name == selected_name
-        )
+        result: dict[str, object] = {
+            "name": name,
+            "parameters": parameters,
+        }
 
-        validator = SchemaPrefixValidator([selected_function])
-
-        json_prefix = (
-            '{"name":'
-            + json.dumps(selected_function.name, ensure_ascii=False)
-            + ',"parameters":{'
-        )
-
-        prompt = self._build_prompt(
-            user_prompt,
-            selected_function,
-        ) + "\n" + json_prefix
-
-        input_ids = self.model.encode(prompt)
-        generated_text = json_prefix
-
-        for _ in range(1, self.max_new_tokens + 1):
-            next_token_id, next_text, token_text = self._get_next_token(
-                input_ids,
-                generated_text,
-                validator,
+        if not self.validate_call(result):
+            raise RuntimeError(
+                "Generated function call violates the schema."
             )
 
-            input_ids.append(next_token_id)
-            generated_text = next_text
+        return result
 
-            if "}" not in token_text:
-                continue
+    def build_prompt(self, user_prompt: str) -> str:
+        """Wrap a request in the chat template (thinking disabled).
 
-            if not generated_text.rstrip().endswith("}"):
-                continue
+        Args:
+            user_prompt: Natural-language request.
 
-            try:
-                result = json.loads(generated_text)
-            except json.JSONDecodeError:
-                continue
+        Returns:
+            The full prompt text.
+        """
+        return (
+            "<|im_start|>system\n" + self._system_prompt + "<|im_end|>\n"
+            "<|im_start|>user\n" + user_prompt + "<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        )
 
-            if not isinstance(result, dict):
-                continue
+    def walk_trie(self, ids: list[int], root: TrieNode) -> str:
+        """Write one of the trie's texts, token by token.
 
-            if not validator.validate_call(result):
-                raise RuntimeError(
-                    "Generated JSON is complete but violates the schema."
+        At each node only the children (tokens that continue some allowed
+        text) can be chosen. If an allowed text is also the prefix of a
+        longer one, the stop or comma token is allowed too, so the model
+        can end the shorter text.
+
+        Args:
+            ids: Current token sequence (extended in place).
+            root: Trie holding the allowed texts.
+
+        Returns:
+            The chosen text.
+
+        Raises:
+            RuntimeError: If the trie has no valid continuation.
+        """
+        node = root
+
+        while True:
+            allowed = list(node.children)
+
+            if node.value is not None:
+                if not node.children:
+                    return node.value
+
+                allowed += [self._stop_id, self._comma_id]
+
+            new_id = self.pick(ids, allowed)
+            child = node.children.get(new_id)
+
+            if child is None:
+                if node.value is None:
+                    raise RuntimeError("No valid trie continuation.")
+
+                return node.value
+
+            ids.append(new_id)
+            node = child
+
+    def pick(self, ids: list[int], allowed: Any) -> int:
+        """Return the most likely token among the allowed ones.
+
+        This is the single place where the logits are masked: tokens that
+        are not allowed can never be selected.
+
+        Args:
+            ids: Current token sequence.
+            allowed: Token ids that may be selected.
+
+        Returns:
+            The selected token id.
+
+        Raises:
+            RuntimeError: If no allowed token exists.
+        """
+        logits = np.asarray(
+            self.model.get_logits(ids),
+            dtype=np.float64,
+        )
+        allowed = np.asarray(allowed, dtype=np.int64)
+
+        if allowed.size == 0:
+            raise RuntimeError("No valid token to choose.")
+
+        return int(allowed[int(np.argmax(logits[allowed]))])
+
+    def generate_value(self, ids: list[int], kind: str) -> object:
+        """Generate one typed value.
+
+        Args:
+            ids: Current token sequence (extended in place).
+            kind: JSON type name of the value.
+
+        Returns:
+            The generated Python value.
+
+        Raises:
+            RuntimeError: If the value is not finite.
+        """
+        if kind == "number":
+            value = float(self.generate_number(ids, True))
+
+            if not math.isfinite(value):
+                raise RuntimeError("Invalid numeric value.")
+
+            return value
+
+        if kind == "integer":
+            return int(self.generate_number(ids, False))
+
+        if kind == "boolean":
+            return self.walk_trie(ids, self._bool_trie) == "true"
+
+        ids.extend(self.model.encode('"'))
+        return self.generate_string(ids)
+
+    def generate_number(self, ids: list[int], allow_dot: bool) -> str:
+        """Generate the text of a number.
+
+        Generation stops when the number is complete and the model prefers
+        the stop or comma token over another numeric token.
+
+        Args:
+            ids: Current token sequence (extended in place).
+            allow_dot: False to generate an integer.
+
+        Returns:
+            The number text.
+
+        Raises:
+            RuntimeError: If no valid number could be generated.
+        """
+        number = ""
+
+        for _ in range(self.MAX_NUM_TOKENS):
+            allowed = [
+                i for i in self._num_ids
+                if self.is_number_prefix(
+                    number + self._tokens[i], allow_dot
                 )
+            ]
 
-            parameters = cast(dict[str, object], result["parameters"])
+            if self.is_complete_number(number, allow_dot):
+                allowed += [self._stop_id, self._comma_id]
 
-            result["parameters"] = self._normalize_parameters(
-                parameters,
-                selected_function,
+            new_id = self.pick(ids, allowed)
+
+            if new_id in (self._stop_id, self._comma_id):
+                break
+
+            ids.append(new_id)
+            number += self._tokens[new_id]
+
+        while number and not self.is_complete_number(number, allow_dot):
+            number = number[:-1]
+
+        if not number:
+            raise RuntimeError("Could not generate a valid number.")
+
+        return number
+
+    @staticmethod
+    def is_number_prefix(text: str, allow_dot: bool = True) -> bool:
+        """Check whether text can still become a valid number.
+
+        Args:
+            text: Number text generated so far.
+            allow_dot: False to accept integers only.
+
+        Returns:
+            True if the text is a valid number prefix.
+        """
+        if not allow_dot:
+            pattern = r"-?\d*"
+        else:
+            mantissa = r"(?:\d+\.?\d*|\.\d+)"
+            exponent = r"(?:[eE][+-]?\d*)?"
+            pattern = rf"-?(?:{mantissa}{exponent}|\.?)"
+
+        return re.fullmatch(pattern, text) is not None
+
+    @staticmethod
+    def is_complete_number(text: str, allow_dot: bool = True) -> bool:
+        """Check whether text is a finished number.
+
+        Args:
+            text: Number text generated so far.
+            allow_dot: False to accept integers only.
+
+        Returns:
+            True if the text is a complete number.
+        """
+        if not allow_dot:
+            pattern = r"-?\d+"
+        else:
+            pattern = r"-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?"
+
+        return re.fullmatch(pattern, text) is not None
+
+    def generate_string(self, ids: list[int]) -> str:
+        """Generate a string value, stopping at the closing quote.
+
+        The opening quote must already be in ``ids``.
+
+        Args:
+            ids: Current token sequence (extended in place).
+
+        Returns:
+            The string content without quotes.
+        """
+        string = ""
+
+        for _ in range(self.max_new_tokens):
+            new_id = self.pick(ids, self._str_ids)
+            text = self._tokens[new_id]
+            end = self.find_end(string, text)
+
+            if end is None:
+                ids.append(new_id)
+                string += text
+                continue
+
+            head = text[:end]
+            string += head
+
+            if head:
+                ids.extend(self.model.encode(head))
+
+            break
+
+        ids.append(self._quote_id)
+        return self.unescape(string)
+
+    @staticmethod
+    def find_end(prefix: str, text: str) -> int | None:
+        """Find the first unescaped quote in a new piece of text.
+
+        Args:
+            prefix: String content generated before ``text``.
+            text: New token text to search.
+
+        Returns:
+            Index of the closing quote in ``text``, or None.
+        """
+        escaped = False
+
+        for char in prefix:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+
+        for index, char in enumerate(text):
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                return index
+
+        return None
+
+    @staticmethod
+    def unescape(text: str) -> str:
+        r"""Turn ``\"`` into a quote and ``\\`` into one backslash.
+
+        Args:
+            text: Raw string content.
+
+        Returns:
+            The unescaped text.
+        """
+        return re.sub(r'\\(["\\])', r"\1", text)
+
+    def validate_call(self, data: object) -> bool:
+        """Validate a complete function call.
+
+        Args:
+            data: Generated function call to validate.
+
+        Returns:
+            True if the call matches the function schema, False otherwise.
+        """
+        if not isinstance(data, dict):
+            return False
+
+        if set(data) != {"name", "parameters"}:
+            return False
+
+        function = self._functions.get(data["name"])
+        parameters = data["parameters"]
+
+        if function is None or not isinstance(parameters, dict):
+            return False
+
+        if set(parameters) != set(function.parameters):
+            return False
+
+        return all(
+            self.matches_type(parameters[key], definition.type)
+            for key, definition in function.parameters.items()
+        )
+
+    @staticmethod
+    def matches_type(value: object, kind: str) -> bool:
+        """Check whether a Python value matches a JSON type.
+
+        Args:
+            value: Python value to check.
+            kind: JSON type name (e.g. ``"string"`` or ``"number"``).
+
+        Returns:
+            True if the value matches the JSON type, False otherwise.
+        """
+        if kind == "string":
+            return isinstance(value, str)
+
+        if kind == "boolean":
+            return isinstance(value, bool)
+
+        if kind == "integer":
+            return isinstance(value, int) and not isinstance(value, bool)
+
+        if kind == "number":
+            return (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
             )
 
-            return cast(dict[str, object], result)
-
-        raise RuntimeError(
-            "Maximum generation length reached. "
-            f"Generated text: {generated_text}"
-        )
+        return False

@@ -1,3 +1,4 @@
+"""Application entrypoint for loading inputs and writing function calls."""
 
 import json
 import sys
@@ -17,7 +18,6 @@ def main() -> None:
     Raises:
         SystemExit: Exits with status code 1 on handled runtime/input errors.
     """
-
     args = parse_args()
 
     try:

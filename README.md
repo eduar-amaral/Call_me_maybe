@@ -1,4 +1,3 @@
-
 *This project has been created as part of the 42 curriculum by eamaral-.*
 
 # call_me_maybe
@@ -55,47 +54,45 @@ The application loads the function definitions and input prompts, generates the 
 
 ## Algorithm explanation
 
-The constrained-decoding pipeline follows a token-by-token approach:
+The pipeline separates function selection from parameter generation:
 
-1. Available function definitions establish the expected function-call structure.
-2. A prompt provides the language model with the available functions and the user's request.
-3. The model produces logits representing possible next tokens.
-4. Candidate tokens are considered in descending order of their logits.
-5. Each candidate is evaluated against the current partial JSON sequence.
-6. A token is accepted only if the resulting prefix remains compatible with a valid function call.
-7. Generation stops when a complete function call has been produced and validated.
+1. The available function definitions establish the allowed function names and parameter types.
+2. A trie restricts function-name generation to exact token sequences from those definitions.
+3. The language model selects the function by constrained greedy decoding.
+4. For each parameter of the selected function, the model receives a prompt containing the user request, the parameter name, and the required JSON type.
+5. Constrained decoding allows only tokens that preserve a valid prefix for that type.
+6. The Python application validates and decodes each parameter value.
+7. The function name and parameters are assembled into a dictionary and serialized by `json.dump()`.
 
-The language model remains responsible for selecting the function and generating its parameter values. The constrained-decoding mechanism restricts the output so that invalid JSON structures, unknown function names, and incompatible parameters are rejected during generation.
+The language model is therefore responsible for semantic function selection and argument extraction. It does not generate JSON keys, punctuation, or the complete function-call object. Python owns the output structure, so the final JSON cannot contain extra fields or key-name errors.
 
 ## Design decisions
 
-- **Constrained decoding:** Candidate tokens are filtered before acceptance, keeping generation compatible with the expected function-call structure.
-- **Prefix validation:** Partial JSON sequences are validated before accepting new tokens.
-- **Prefix caching:** Previously evaluated prefixes can reuse validation results, avoiding unnecessary repeated work.
-- **Schema-aware validation:** Function names, parameter names, and parameter types are checked against the available function definitions.
-- **Separation of concerns:** Prompt construction, token selection, JSON parsing, and function-call validation are handled by separate components.
+- **Separate function and argument generation:** Function-name selection and parameter extraction are independent constrained-decoding operations.
+- **Typed parameter decoding:** Candidate tokens must remain compatible with the selected parameter's JSON type.
+- **Trie-based function selection:** The function name is selected only from the names declared in the input definitions.
+- **Python assembly:** The final object is constructed from the selected name and validated parameter dictionary.
+- **Schema-aware validation:** Pydantic models and `SchemaPrefixValidator` validate definitions and final function calls.
 
 ## Performance analysis
 
 The main performance bottleneck is the repeated forward pass through the language model.
 
-Constrained decoding requires evaluating candidate tokens at each generation step. This introduces additional computation compared with unrestricted generation. The implementation reduces avoidable overhead through prompt construction and prefix-validation caching, but model inference remains the dominant cost.
+Constrained decoding requires evaluating candidate tokens at each generation step. This introduces additional computation compared with unrestricted generation. The implementation reduces avoidable overhead through prompt construction and typed-value prefix validation, but model inference remains the dominant cost.
+
+The main challenge was balancing natural language extraction with strict parameter-type requirements.
+
+A language model can generate text that appears reasonable but is incompatible with a selected parameter type. The constrained-decoding approach evaluates candidate prefixes and accepts only values that can become valid values of the required JSON type.
 
 During a local execution using the 11 prompts provided in `function_calling_tests.json`, all 11 function calls completed successfully.
 
-Observed execution times:
-
-- Total execution time: approximately 7 minutes and 45 seconds.
-- Fastest prompt: approximately 25 seconds.
-- Slowest prompt: approximately 82 seconds.
-
-These measurements depend on the hardware and execution environment. All 11 prompts completed in less than five minutes individually during this run.
+Execution time varies by hardware and model-cache state. The required reliability target is measured by function selection, parameter extraction, and JSON validation across varied prompts rather than by a single local run.
 
 ## Challenges faced
 
-The main challenge was balancing the model's natural generation behavior with strict structural requirements.
+The main challenge was balancing natural-language extraction with strict parameter-type requirements.
 
-A language model can produce tokens that appear reasonable in natural language but are invalid in the context of a partially generated JSON object. The constrained-decoding approach addresses this by evaluating candidate prefixes before accepting them.
+A language model can generate text that appears reasonable but is incompatible with a selected parameter type. The constrained-decoding approach evaluates candidate prefixes and accepts only values that can become valid values of the required JSON type.
 
 Another challenge was working within the project restrictions. The implementation uses the provided SDK through its public interface and avoids relying on private SDK methods or prohibited libraries.
 
