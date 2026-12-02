@@ -61,3 +61,15 @@ class LanguageModel(BaseModel):
             list[float],
             self._model.get_logits_from_input_ids(input_ids),
         )
+
+    def get_path_to_vocab_file(self) -> str:
+        """Get the path to the tokenizer vocabulary file.
+
+        Returns:
+            Absolute path to ``vocab.json``.
+        """
+        return cast(str, self._model.get_path_to_vocab_file())
+
+    def get_path_to_tokenizer_file(self) -> str:
+        """Get the path to the tokenizer configuration file."""
+        return cast(str, self._model.get_path_to_tokenizer_file())
